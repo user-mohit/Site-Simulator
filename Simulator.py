@@ -3,6 +3,8 @@ import os
 import shutil
 import subprocess
 import time
+import logging
+from logging.handlers import RotatingFileHandler
 
 import paho.mqtt.client as mqtt
 
@@ -14,12 +16,42 @@ MQTT_PORT = 1883
 MQTT_TOPIC = "Operation"
 
 ROOT_PATH = r"C:\WheelMAP"
-SOURCE_FOLDER = r"D:\WPS\Simulation\Event_1"
+
+EVENTS_ROOT = r"D:\WPS\Simulation"
+EVENT_INTERVAL_SECONDS = 45 * 60  # 45 minutes
 
 SIMULATOR_EXE = r"D:\Mohit\WPMS_Code\AEI\dist\aei_arrival_simulator.exe"
 DUMP_FOLDER = r"D:\Mohit\WPMS_Code\AEI\dump"
 
 WAIT_TIMEOUT_SECONDS = 30
+
+LOG_FILE = r"stress_test.log"
+
+
+# ==========================================
+# Logging Setup
+# ==========================================
+logger = logging.getLogger("StressTest")
+logger.setLevel(logging.INFO)
+
+formatter = logging.Formatter(
+    "%(asctime)s | %(levelname)s | %(message)s",
+    datefmt="%Y-%m-%d %H:%M:%S"
+)
+
+file_handler = RotatingFileHandler(
+    LOG_FILE,
+    maxBytes=10 * 1024 * 1024,
+    backupCount=5
+)
+file_handler.setFormatter(formatter)
+
+console_handler = logging.StreamHandler()
+console_handler.setFormatter(formatter)
+
+logger.addHandler(file_handler)
+logger.addHandler(console_handler)
+
 
 # ==========================================
 # MQTT
@@ -32,7 +64,7 @@ client.loop_start()
 def send_command(payload):
     message = json.dumps(payload)
     client.publish(MQTT_TOPIC, message)
-    print(f"Sent: {message}")
+    logger.info(f"Sent MQTT: {message}")
 
 
 # ==========================================
@@ -72,30 +104,17 @@ def get_latest_timestamp_folder(root_path):
 
 
 def copy_folders_to_timestamp(source_folder, destination_folder):
-    """
-    Copy only folders from source_folder
-    to timestamp folder.
-    """
     for item in os.listdir(source_folder):
         src = os.path.join(source_folder, item)
 
         if os.path.isdir(src):
             dst = os.path.join(destination_folder, item)
 
-            shutil.copytree(
-                src,
-                dst,
-                dirs_exist_ok=True
-            )
-
-            print(f"Copied folder: {item}")
+            shutil.copytree(dst=dst, src=src, dirs_exist_ok=True)
+            logger.info(f"Copied folder: {item}")
 
 
 def copy_txt_to_dump(source_folder, dump_folder):
-    """
-    Copy txt file from source folder
-    to dump folder.
-    """
     copied_file = None
 
     for item in os.listdir(source_folder):
@@ -105,129 +124,153 @@ def copy_txt_to_dump(source_folder, dump_folder):
             dst = os.path.join(dump_folder, item)
 
             shutil.copy2(src, dst)
-
             copied_file = dst
 
-            print(f"Copied txt file: {dst}")
+            logger.info(f"Copied TXT: {dst}")
             break
 
     return copied_file
 
 
-# ==========================================
-# Record current newest folder
-# ==========================================
-folder_before_init = get_latest_timestamp_folder(ROOT_PATH)
+def get_event_folders(events_root):
+    folders = []
+
+    for item in sorted(os.listdir(events_root)):
+        path = os.path.join(events_root, item)
+
+        if os.path.isdir(path):
+            folders.append(path)
+
+    return folders
+
 
 # ==========================================
-# Send INIT
+# Core Event Execution
 # ==========================================
-send_command({
-    "Operation": "INIT",
-    "Data": {}
-})
+def run_event(source_folder):
 
-# ==========================================
-# Start Simulator
-# ==========================================
-print("Starting AEI simulator...")
+    logger.info("=" * 80)
+    logger.info(f"Starting Event: {source_folder}")
+    logger.info("=" * 80)
 
-simulator = subprocess.Popen(
-    [SIMULATOR_EXE],
-    stdin=subprocess.PIPE,
-    text=True
-)
+    folder_before_init = get_latest_timestamp_folder(ROOT_PATH)
 
-# ==========================================
-# Wait for new timestamp folder
-# ==========================================
-print("Waiting for C++ application to create folder...")
+    # INIT
+    send_command({
+        "Operation": "INIT",
+        "Data": {}
+    })
 
-new_folder = None
-start_time = time.time()
+    logger.info("Starting simulator...")
 
-while time.time() - start_time < WAIT_TIMEOUT_SECONDS:
-
-    latest_folder = get_latest_timestamp_folder(ROOT_PATH)
-
-    if latest_folder and latest_folder != folder_before_init:
-        new_folder = latest_folder
-        break
-
-    time.sleep(1)
-
-if not new_folder:
-    raise TimeoutError(
-        f"No new folder detected within "
-        f"{WAIT_TIMEOUT_SECONDS} seconds."
+    simulator = subprocess.Popen(
+        [SIMULATOR_EXE],
+        stdin=subprocess.PIPE,
+        text=True
     )
 
-print(f"Detected new folder: {new_folder}")
+    # Wait for folder creation
+    logger.info("Waiting for folder creation...")
+
+    new_folder = None
+    start_time = time.time()
+
+    while time.time() - start_time < WAIT_TIMEOUT_SECONDS:
+
+        latest = get_latest_timestamp_folder(ROOT_PATH)
+
+        if latest and latest != folder_before_init:
+            new_folder = latest
+            break
+
+        time.sleep(1)
+
+    if not new_folder:
+        raise TimeoutError("No new timestamp folder detected")
+
+    logger.info(f"Detected folder: {new_folder}")
+
+    # Copy event data
+    copy_folders_to_timestamp(source_folder, new_folder)
+    copied_txt = copy_txt_to_dump(source_folder, DUMP_FOLDER)
+
+    # Simulator interaction
+    logger.info("Sending YES to simulator...")
+
+    if simulator.stdin:
+        simulator.stdin.write("yes\n")
+        simulator.stdin.flush()
+
+        time.sleep(2)
+
+        simulator.stdin.write("exit\n")
+        simulator.stdin.flush()
+
+    time.sleep(10)
+
+    if copied_txt and os.path.exists(copied_txt):
+        os.remove(copied_txt)
+        logger.info(f"Deleted: {copied_txt}")
+
+    # Logging
+    send_command({"Operation": "LOGSTART"})
+    logger.info("LOGSTART sent")
+
+    time.sleep(10)
+
+    send_command({"Operation": "LOGSTOP"})
+    logger.info("LOGSTOP sent")
+
+    try:
+        simulator.wait(timeout=30)
+    except subprocess.TimeoutExpired:
+        logger.warning("Simulator timeout, killing process")
+        simulator.kill()
+
+    logger.info(f"Completed Event: {source_folder}")
+
 
 # ==========================================
-# Copy 4 folders to timestamp folder
+# Main Loop
 # ==========================================
-copy_folders_to_timestamp(
-    SOURCE_FOLDER,
-    new_folder
-)
+try:
+    logger.info("========================================")
+    logger.info("STRESS TEST STARTED")
+    logger.info("========================================")
+    logger.info(f"Event interval: {EVENT_INTERVAL_SECONDS/60:.0f} minutes")
 
-# ==========================================
-# Copy txt to dump folder
-# ==========================================
-copied_txt = copy_txt_to_dump(
-    SOURCE_FOLDER,
-    DUMP_FOLDER
-)
+    while True:
 
-# ==========================================
-# Send YES to simulator
-# ==========================================
-print("Sending YES to simulator...")
+        event_folders = get_event_folders(EVENTS_ROOT)
 
-if simulator.stdin:
-    simulator.stdin.write("yes\n")
-    simulator.stdin.flush()
-    
-    time.sleep(2)
+        if not event_folders:
+            logger.warning("No event folders found")
+            time.sleep(60)
+            continue
+        for idx, event_folder in enumerate(event_folders, start=1):
 
-    simulator.stdin.write("exit\n")
-    simulator.stdin.flush()
+            try:
+                run_event(event_folder)
 
-# ==========================================
-# Wait 10 seconds
-# ==========================================
-time.sleep(10)
+            except Exception as e:
+                logger.error(f"Event failed: {event_folder}")
+                logger.exception(e)
 
-# ==========================================
-# Delete txt from dump
-# ==========================================
-if copied_txt and os.path.exists(copied_txt):
-    os.remove(copied_txt)
-    print(f"Deleted: {copied_txt}")
+            # Event 4 gets 25 min, all others get 45 min
+            wait_time = 25 * 60 if idx == 4 else 45 * 60
 
-# ==========================================
-# Send LOGSTART
-# ==========================================
-send_command({
-    "Operation": "LOGSTART"
-})
+            logger.info(
+                f"Waiting {wait_time / 60:.0f} minutes..."
+            )
 
-print("Logging started...")
+            time.sleep(wait_time)
 
-time.sleep(10)
+        logger.info("Completed full cycle, restarting...")
 
-# ==========================================
-# Send LOGSTOP
-# ==========================================
-send_command({
-    "Operation": "LOGSTOP"
-})
+except KeyboardInterrupt:
+    logger.info("Stopped by user (KeyboardInterrupt)")
 
-print("Logging stopped.")
-
-# ==========================================
-# Cleanup
-# ==========================================
-client.loop_stop()
-client.disconnect()
+finally:
+    client.loop_stop()
+    client.disconnect()
+    logger.info("MQTT disconnected")
